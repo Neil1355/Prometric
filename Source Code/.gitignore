@@ -16,3 +16,4 @@ Thumbs.db
 build/
 dist/
 *.spec
+Views/feedback_cache.json

@@ -3,15 +3,10 @@ Migration script to hash all existing plaintext passwords using bcrypt.
 This script is safe to run multiple times - it only hashes plaintext passwords.
 """
 
-import sys
-import os
 import bcrypt
 import mysql.connector
 from datetime import datetime
-
-# Add model path
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views')))
-import models as ml
+import os
 
 DB_CONFIG = {
     'host': os.getenv('PROMETRIC_DB_HOST', 'localhost'),
@@ -63,7 +58,7 @@ def hash_employee_passwords():
             # Update database
             cursor.execute(
                 "UPDATE employee_personal SET password = %s WHERE employee_id = %s",
-                (hashed, emp_id)
+                (hashed, str(emp_id))
             )
             updated_count += 1
         
@@ -103,7 +98,7 @@ def hash_student_passwords():
             # Update database
             cursor.execute(
                 "UPDATE student SET password = %s WHERE student_id = %s",
-                (hashed, student_id)
+                (hashed, str(student_id))
             )
             updated_count += 1
         
@@ -143,7 +138,7 @@ def hash_manager_passwords():
             # Update database
             cursor.execute(
                 "UPDATE managers SET password = %s WHERE id = %s",
-                (hashed, mgr_id)
+                (hashed, str(mgr_id))
             )
             updated_count += 1
         

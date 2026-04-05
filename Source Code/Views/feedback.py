@@ -85,9 +85,14 @@ def submit_rating():
 
     }
 
-    ml.submit_student_feedback(data)
+    try:
+        ml.submit_student_feedback(data)
+    except Exception as e:
+        messagebox.showerror("Submit Failed", f"Could not submit feedback.\n{e}")
+        return
+
     messagebox.showinfo("Success", f"Feedback submitted for {tutor_name}!")
-    root.destroy()
+    ml.launch_student_dashboard_by_id(student_id, root)
 
 tk.Button(
     root,

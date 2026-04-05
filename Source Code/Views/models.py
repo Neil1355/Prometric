@@ -3,6 +3,7 @@ import sys
 import subprocess
 import mysql.connector
 import bcrypt
+import json
 from datetime import datetime, timedelta, date
 import calendar
 import os as _os
@@ -19,6 +20,38 @@ def connect_db():
         port=int(os.getenv("PROMETRIC_DB_PORT", "3306")),
         connection_timeout=3
     )
+
+
+def _smooth_close(root, delay_ms=70):
+    """Best-effort close that avoids abrupt flicker between windows."""
+    if root is None:
+        return
+    try:
+        root.update_idletasks()
+        root.withdraw()
+    except Exception:
+        pass
+    try:
+        root.after(delay_ms, root.destroy)
+    except Exception:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def _launch_script(script_name, args=None, root=None):
+    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', script_name))
+    cmd = [sys.executable, dashboard_path]
+    if args:
+        cmd.extend([str(a) for a in args])
+    subprocess.Popen(cmd)
+    _smooth_close(root)
+
+
+def launch_script(script_name, args=None, root=None):
+    """Public wrapper for smooth script transitions from other view modules."""
+    _launch_script(script_name, args=args, root=root)
 
 
 def _to_text(value):
@@ -75,6 +108,72 @@ def _maybe_upgrade_password_hash(cursor, table, id_col, id_value, pwd_col, input
             sql = f"UPDATE {table} SET {pwd_col} = %s WHERE {id_col} = %s"
             cursor.execute(sql, (new_hash, id_value))
     return True
+
+
+def _get_table_columns(cursor, table_name):
+    """Return lowercase column names for a table without INFORMATION_SCHEMA usage."""
+    meta_conn = None
+    meta_cursor = None
+    try:
+        # Use a separate connection so metadata lookups never poison active app queries.
+        meta_conn = connect_db()
+        meta_cursor = meta_conn.cursor()
+        meta_cursor.execute(f"SHOW COLUMNS FROM `{table_name}`")
+        rows = meta_cursor.fetchall() or []
+        cols = set()
+        for row in rows:
+            # SHOW COLUMNS returns tuples: (Field, Type, Null, Key, Default, Extra)
+            if row and row[0]:
+                cols.add(str(row[0]).lower())
+        return cols
+    except Exception:
+        # If metadata access is unavailable, fail soft and let callers fall back.
+        return set()
+    finally:
+        if meta_cursor:
+            try:
+                meta_cursor.close()
+            except Exception:
+                pass
+        if meta_conn:
+            try:
+                meta_conn.close()
+            except Exception:
+                pass
+
+
+def _append_offline_feedback(entry):
+    """Persist feedback locally when the database is read-only or unavailable."""
+    cache_path = os.path.join(os.path.dirname(__file__), "feedback_cache.json")
+    try:
+        if os.path.exists(cache_path):
+            with open(cache_path, "r", encoding="utf-8") as handle:
+                items = json.load(handle)
+                if not isinstance(items, list):
+                    items = []
+        else:
+            items = []
+    except Exception:
+        items = []
+
+    items.append(entry)
+    with open(cache_path, "w", encoding="utf-8") as handle:
+        json.dump(items, handle, indent=2, default=str)
+
+
+def _coerce_datetime(value):
+    """Accept datetime objects or common string formats and return a datetime."""
+    if value is None:
+        return datetime.now()
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+            try:
+                return datetime.strptime(value, fmt)
+            except ValueError:
+                pass
+    raise ValueError(f"Invalid submitted_on value: {value!r}")
 
 # Employee helpers
 
@@ -169,18 +268,39 @@ def get_employee_details(emp_id):
     return result
 
 def get_employee_overall_rating(employee_id):
-    # avg rating from student_feedback
+    """Return employee overall rating from the best available source."""
     conn, cursor = None, None
     try:
         conn = connect_db()
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT ROUND(AVG(rating), 2)
-            FROM student_feedback
-            WHERE employee_id = %s
-        """, (employee_id,))
-        result = cursor.fetchone()
-        return result[0] if result and result[0] else 0.0
+        cursor = conn.cursor(dictionary=True)
+
+        ratings_cols = _get_table_columns(cursor, "ratings")
+        score_col = None
+        for candidate in ("final_score", "student_feedback", "rating"):
+            if candidate in ratings_cols:
+                score_col = candidate
+                break
+
+        if score_col:
+            cursor.execute(
+                f"SELECT ROUND(AVG({score_col}), 2) AS avg_score FROM ratings WHERE employee_id = %s",
+                (employee_id,)
+            )
+            row = cursor.fetchone() or {}
+            if row.get("avg_score") is not None:
+                return float(row["avg_score"])
+
+        sf_cols = _get_table_columns(cursor, "student_feedback")
+        if "rating" in sf_cols:
+            cursor.execute(
+                "SELECT ROUND(AVG(rating), 2) AS avg_score FROM student_feedback WHERE employee_id = %s",
+                (employee_id,)
+            )
+            row = cursor.fetchone() or {}
+            if row.get("avg_score") is not None:
+                return float(row["avg_score"])
+
+        return 0.0
     finally:
         if cursor: cursor.close()
         if conn: conn.close()
@@ -202,64 +322,123 @@ def get_employee_task_efficiency(employee_id):
         if cursor: cursor.close()
         if conn: conn.close()
 
-def get_employee_overall_rating(emp_id):
-    # avg final_score from ratings
-    conn = connect_db()
-    cursor = conn.cursor()
-    sql = """
-        SELECT AVG(final_score)
-        FROM ratings
-        WHERE employee_id = %s
-    """
-    cursor.execute(sql, (emp_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return round(result[0], 2) if result[0] else 0.0
-
 def get_employee_review_months(emp_id):
-    # months with feedback: include ratings + student_feedback
-    conn = connect_db()
-    cursor = conn.cursor()
-    sql = """
-        SELECT DISTINCT month FROM (
-            SELECT DATE_FORMAT(submitted_on, '%Y-%m') AS month
-            FROM ratings
-            WHERE employee_id = %s
-            UNION
-            SELECT DATE_FORMAT(submitted_on, '%Y-%m') AS month
-            FROM student_feedback
-            WHERE employee_id = %s
-        ) AS months
-        ORDER BY month DESC
-    """
-    cursor.execute(sql, (emp_id, emp_id))
-    months = [row[0] for row in cursor.fetchall()]
-    conn.close()
-    return months
+    # months with feedback: include ratings + student_feedback (supports both schema variants)
+    conn, cursor = None, None
+    try:
+        conn = connect_db()
+        cursor = conn.cursor(dictionary=True)
+
+        month_values = set()
+
+        ratings_cols = _get_table_columns(cursor, "ratings")
+        if {"month", "year"}.issubset(ratings_cols):
+            cursor.execute(
+                "SELECT DISTINCT year, month FROM ratings WHERE employee_id = %s",
+                (emp_id,)
+            )
+            for row in cursor.fetchall():
+                y = row.get("year")
+                m = row.get("month")
+                if y and m:
+                    month_values.add(f"{int(y):04d}-{int(m):02d}")
+        elif "submitted_on" in ratings_cols:
+            cursor.execute(
+                "SELECT DISTINCT DATE_FORMAT(submitted_on, '%Y-%m') AS ym FROM ratings WHERE employee_id = %s",
+                (emp_id,)
+            )
+            for row in cursor.fetchall():
+                ym = row.get("ym")
+                if ym:
+                    month_values.add(ym)
+
+        sf_cols = _get_table_columns(cursor, "student_feedback")
+        sf_date_col = "submitted_on" if "submitted_on" in sf_cols else ("date_submitted" if "date_submitted" in sf_cols else None)
+        if sf_date_col:
+            cursor.execute(
+                f"SELECT DISTINCT DATE_FORMAT({sf_date_col}, '%Y-%m') AS ym FROM student_feedback WHERE employee_id = %s",
+                (emp_id,)
+            )
+            for row in cursor.fetchall():
+                ym = row.get("ym")
+                if ym:
+                    month_values.add(ym)
+
+        return sorted(month_values, reverse=True)
+    finally:
+        if cursor: cursor.close()
+        if conn: conn.close()
 
 
 def get_employee_rating_by_month(emp_id, month_str):
-    # average metrics for a month
-    conn = connect_db()
-    cursor = conn.cursor()
-    sql = """
-        SELECT
-            AVG(student_feedback),
-            AVG(task_efficiency),
-            AVG(engagement_level),
-            AVG(use_of_examples),
-            AVG(adaptability),
-            AVG(after_class_responsiveness),
-            AVG(confidence_boost),
-            AVG(final_score)
-        FROM ratings
-        WHERE employee_id = %s
-        AND DATE_FORMAT(submitted_on, '%Y-%m') = %s
-    """
-    cursor.execute(sql, (emp_id, month_str))
-    result = cursor.fetchone()
-    conn.close()
-    return result
+    # average metrics for a month; falls back cleanly for simplified schemas
+    conn, cursor = None, None
+    try:
+        conn = connect_db()
+        cursor = conn.cursor(dictionary=True)
+
+        ratings_cols = _get_table_columns(cursor, "ratings")
+        has_ratings_date = "submitted_on" in ratings_cols
+        has_ratings_month_year = {"month", "year"}.issubset(ratings_cols)
+
+        metric_keys = [
+            "student_feedback",
+            "task_efficiency",
+            "engagement_level",
+            "use_of_examples",
+            "adaptability",
+            "after_class_responsiveness",
+            "confidence_boost",
+            "final_score",
+        ]
+
+        if all(k in ratings_cols for k in metric_keys) and has_ratings_date:
+            cursor.execute(
+                """
+                SELECT
+                    AVG(student_feedback) AS student_feedback,
+                    AVG(task_efficiency) AS task_efficiency,
+                    AVG(engagement_level) AS engagement_level,
+                    AVG(use_of_examples) AS use_of_examples,
+                    AVG(adaptability) AS adaptability,
+                    AVG(after_class_responsiveness) AS after_class_responsiveness,
+                    AVG(confidence_boost) AS confidence_boost,
+                    AVG(final_score) AS final_score
+                FROM ratings
+                WHERE employee_id = %s
+                  AND DATE_FORMAT(submitted_on, '%Y-%m') = %s
+                """,
+                (emp_id, month_str)
+            )
+            row = cursor.fetchone() or {}
+            return tuple(row.get(k) for k in metric_keys)
+
+        # simplified ratings schema: expose available avg rating in first and last slots
+        if "rating" in ratings_cols and (has_ratings_date or has_ratings_month_year):
+            if has_ratings_month_year:
+                try:
+                    year_value, month_value = month_str.split("-", 1)
+                    month_value = int(month_value)
+                    year_value = int(year_value)
+                except Exception:
+                    return (None, None, None, None, None, None, None, None)
+                cursor.execute(
+                    "SELECT AVG(rating) AS avg_rating FROM ratings WHERE employee_id = %s AND month = %s AND year = %s",
+                    (emp_id, month_value, year_value)
+                )
+            else:
+                cursor.execute(
+                    "SELECT AVG(rating) AS avg_rating FROM ratings WHERE employee_id = %s AND DATE_FORMAT(submitted_on, '%Y-%m') = %s",
+                    (emp_id, month_str)
+                )
+            row = cursor.fetchone() or {}
+            avg_rating = row.get("avg_rating")
+            return (avg_rating, None, None, None, None, None, None, avg_rating)
+
+        return (None, None, None, None, None, None, None, None)
+    finally:
+        if cursor: cursor.close()
+        if conn: conn.close()
 
 def get_all_student_feedback_for_employee(employee_id):
     # fetch all student_feedback rows for employee
@@ -351,22 +530,27 @@ def create_review_session(employee_id):
         
 def launch_employee_registration(root):
     # open employee registration
-    root.destroy()
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'employee_registration.py'))
-    subprocess.Popen([sys.executable, dashboard_path])
+    _launch_script('employee_registration.py', root=root)
 
 def launch_employee_login(root):
     # open employee login
-    root.destroy()
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'employee_login.py'))
-    subprocess.Popen([sys.executable, dashboard_path])
+    _launch_script('employee_login.py', root=root)
     
-def launch_employee_dashboard(email_id):
+def launch_employee_dashboard(email_id, root=None):
     # launch employee dashboard with id
     emp_id = get_employee_id_by_email(email_id)
     print("Launching dashboard for employee_id:", emp_id)
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'employee_dashboard.py'))
-    subprocess.Popen([sys.executable, dashboard_path, str(emp_id)]) 
+    _launch_script('employee_dashboard.py', args=[emp_id], root=root)
+
+
+def launch_employee_dashboard_by_id(emp_id, root=None):
+    # launch employee dashboard directly with known id from successful login
+    _launch_script('employee_dashboard.py', args=[emp_id], root=root)
+
+
+def launch_student_dashboard_by_id(student_id, root=None):
+    # launch student dashboard directly with known id from successful login
+    _launch_script('student_dashboard.py', args=[student_id], root=root)
     
 # ==================================================
 # STUDENT FUNCTIONS
@@ -441,60 +625,54 @@ def get_student_dashboard_data(student_id):
         conn = connect_db()
         cursor = conn.cursor(dictionary=True)
 
-        # get student basic info
+        # get student basic info (required)
         cursor.execute("SELECT name, course FROM student WHERE student_id = %s", (student_id,))
         student = cursor.fetchone()
         if not student:
             return None
 
-        # count completed ratings for current month
-        # use student_feedback table which now gets a row when a student rates
-        cursor.execute("""
-            SELECT COUNT(*) AS completed
-            FROM student_feedback
-            WHERE student_id = %s
-              AND DATE_FORMAT(submitted_on, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m')
-        """, (student_id,))
-        completed = cursor.fetchone()["completed"]
+        today = datetime.today()
+        current_month = today.month
+        current_year = today.year
 
-        # total tutors matching student's courses
-        total_tutors = get_total_tutors_for_student(student_id)
+        # Use ratings as the monthly source of truth. A tutor rated this month
+        # stays hidden until the next month automatically.
+        cursor.execute(
+            "SELECT DISTINCT employee_id FROM ratings WHERE student_id = %s AND month = %s AND year = %s",
+            (student_id, current_month, current_year)
+        )
+        rated_ids = {row["employee_id"] for row in cursor.fetchall()}
+        cursor.execute(
+            "SELECT COUNT(*) AS completed FROM ratings WHERE student_id = %s AND month = %s AND year = %s",
+            (student_id, current_month, current_year)
+        )
+        completed = int((cursor.fetchone() or {}).get("completed") or 0)
 
-        # pending for this month
-        pending = max(total_tutors - completed, 0)
-
-        # build list of tutor names that match student's course and NOT rated by this student in current month
+        # build list of tutors that match student's course and are not yet rated this month
         course_list = [c.strip() for c in (student["course"] or "").split(",") if c.strip()]
         tutors = []
 
         if course_list:
-            # prepare clauses for subjects
-            where_clause = ' OR '.join(['LOWER(ep.tutored_subject) LIKE %s' for _ in course_list])
-            params = [f"%{c.lower()}%" for c in course_list]
+            try:
+                where_clause = ' OR '.join(['LOWER(ep.tutored_subject) LIKE %s' for _ in course_list])
+                params = [f"%{c.lower()}%" for c in course_list]
+                cursor.execute(f"""
+                    SELECT DISTINCT ep.employee_id, ep.Name, ep.tutored_subject
+                    FROM employee_personal ep
+                    WHERE ({where_clause})
+                    ORDER BY ep.Name
+                """, tuple(params))
+                rows = cursor.fetchall()
+                for row in rows:
+                    emp_id = row["employee_id"]
+                    name = row["Name"]
+                    subject = (row.get("tutored_subject") or "").strip()
+                    if emp_id not in rated_ids:
+                        tutors.append(f"{name} ({subject})" if subject else name)
+            except Exception as e:
+                print("Dashboard tutor query warning:", e)
 
-            # Exclude employee_ids the student has rated in current month
-            # fetch employee ids rated by this student this month
-            cursor.execute("""
-                SELECT DISTINCT employee_id
-                FROM student_feedback
-                WHERE student_id = %s
-                  AND DATE_FORMAT(submitted_on, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m')
-            """, (student_id,))
-            rated_ids = set(r["employee_id"] for r in cursor.fetchall())
-
-            # Now fetch matching tutors and filter client-side by rated_ids (safe and simple)
-            cursor.execute(f"""
-                SELECT DISTINCT ep.employee_id, ep.Name, ep.tutored_subject
-                FROM employee_personal ep
-                WHERE ({where_clause})
-                ORDER BY ep.Name
-            """, tuple(params))
-            rows = cursor.fetchall()
-            for row in rows:
-                emp_id = row["employee_id"]
-                name = row["Name"]
-                if emp_id not in rated_ids:
-                    tutors.append(name)
+        pending = max(len(tutors), 0)
 
         return {
             "name": student["name"],
@@ -515,10 +693,10 @@ def get_completed_count(student_id):
     cursor = conn.cursor()
     query = """
         SELECT COUNT(*)
-        FROM student_feedback
+        FROM ratings
         WHERE student_id = %s
-        AND MONTH(submitted_on) = MONTH(CURRENT_DATE())
-        AND YEAR(submitted_on) = YEAR(CURRENT_DATE())
+        AND month = MONTH(CURRENT_DATE())
+        AND year = YEAR(CURRENT_DATE())
     """
     cursor.execute(query, (student_id,))
     count = cursor.fetchone()[0]
@@ -656,9 +834,11 @@ def get_pending_tutor_list(student_id, return_all=False):
 
         # find employee_ids rated by this student THIS MONTH
         cursor.execute("""
-            SELECT DISTINCT employee_id FROM student_feedback
+            SELECT DISTINCT employee_id
+            FROM ratings
             WHERE student_id = %s
-              AND DATE_FORMAT(submitted_on, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m')
+              AND month = MONTH(CURRENT_DATE())
+              AND year = YEAR(CURRENT_DATE())
         """, (student_id,))
         rated_ids = set(row["employee_id"] for row in cursor.fetchall())
 
@@ -705,9 +885,11 @@ def get_pending_tutors(student_id):
 
         # find employee_ids rated by this student THIS MONTH
         cursor.execute("""
-            SELECT DISTINCT employee_id FROM student_feedback
+            SELECT DISTINCT employee_id
+            FROM ratings
             WHERE student_id = %s
-              AND DATE_FORMAT(submitted_on, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m')
+              AND month = MONTH(CURRENT_DATE())
+              AND year = YEAR(CURRENT_DATE())
         """, (student_id,))
         rated_ids = {r['employee_id'] for r in cursor.fetchall()}
 
@@ -733,7 +915,7 @@ def count_student_feedback(student_id):
         cursor = conn.cursor()
 
         cursor.execute(
-            "SELECT COUNT(*) FROM student_feedback WHERE student_id = %s",
+            "SELECT COUNT(*) FROM ratings WHERE student_id = %s AND month = MONTH(CURRENT_DATE()) AND year = YEAR(CURRENT_DATE())",
             (student_id,)
         )
         completed = cursor.fetchone()[0]
@@ -747,29 +929,65 @@ def count_student_feedback(student_id):
         if conn: conn.close()
 
 def get_student_feedbacks(emp_id):
-    conn = connect_db()
-    cursor = conn.cursor()
-    sql = """
-        SELECT comments
-        FROM ratings
-        WHERE employee_id = %s
-        AND comments IS NOT NULL
-        AND comments <> ''
-    """
-    cursor.execute(sql, (emp_id,))
-    results = cursor.fetchall()
-    conn.close()
-    return [row[0] for row in results]
+    conn, cursor = None, None
+    try:
+        conn = connect_db()
+        cursor = conn.cursor(dictionary=True)
+
+        messages = []
+
+        ratings_cols = _get_table_columns(cursor, "ratings")
+        if "comments" in ratings_cols:
+            cursor.execute(
+                """
+                SELECT comments AS msg
+                FROM ratings
+                WHERE employee_id = %s
+                  AND comments IS NOT NULL
+                  AND TRIM(comments) <> ''
+                ORDER BY submitted_on DESC
+                """,
+                (emp_id,)
+            )
+            messages.extend(row["msg"] for row in cursor.fetchall() if row.get("msg"))
+
+        sf_cols = _get_table_columns(cursor, "student_feedback")
+        sf_comment_col = "comment" if "comment" in sf_cols else ("feedback" if "feedback" in sf_cols else None)
+        sf_date_col = "submitted_on" if "submitted_on" in sf_cols else ("date_submitted" if "date_submitted" in sf_cols else None)
+        if sf_comment_col:
+            order_clause = f"ORDER BY {sf_date_col} DESC" if sf_date_col else ""
+            cursor.execute(
+                f"""
+                SELECT {sf_comment_col} AS msg
+                FROM student_feedback
+                WHERE employee_id = %s
+                  AND {sf_comment_col} IS NOT NULL
+                  AND TRIM({sf_comment_col}) <> ''
+                {order_clause}
+                """,
+                (emp_id,)
+            )
+            messages.extend(row["msg"] for row in cursor.fetchall() if row.get("msg"))
+
+        # Keep newest-first style while removing duplicates preserving order.
+        seen = set()
+        deduped = []
+        for m in messages:
+            if m not in seen:
+                deduped.append(m)
+                seen.add(m)
+        return deduped
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
 
 def launch_student_registration(root):
-    root.destroy()
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'student_registration.py'))
-    subprocess.Popen([sys.executable, dashboard_path])
+    _launch_script('student_registration.py', root=root)
 
 def launch_student_login(root):
-    root.destroy()
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'student_login.py'))
-    subprocess.Popen([sys.executable, dashboard_path])
+    _launch_script('student_login.py', root=root)
 
 def launch_host(root=None):
     """Close current window (if provided) and open the main host/home screen.
@@ -777,13 +995,7 @@ def launch_host(root=None):
     Accepts an optional `root` so callers don't have to pass the current Tk root
     (the back-button handler already destroys the top-level window).
     """
-    if root is not None:
-        try:
-            root.destroy()
-        except Exception:
-            pass
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'host.py'))
-    subprocess.Popen([sys.executable, dashboard_path])
+    _launch_script('host.py', root=root)
 
 def make_back_button(parent, launcher_func, launcher_args=None, text='\u2190 Back'):
     """
@@ -799,36 +1011,24 @@ def make_back_button(parent, launcher_func, launcher_args=None, text='\u2190 Bac
     import tkinter as tk
 
     def on_back():
-        # Best-effort: destroy the current top-level first, then call launcher
-        # in a background thread to avoid race conditions where both the
-        # current window and the target window appear together.
         try:
             root = parent.winfo_toplevel()
         except Exception:
             root = None
 
-        # destroy current window first
-        if root is not None:
+        try:
+            if launcher_args:
+                launcher_func(*launcher_args)
+            else:
+                # Prefer passing current root for smooth close/open behavior.
+                launcher_func(root)
+        except TypeError:
             try:
-                root.destroy()
-            except Exception:
-                pass
-
-        # invoke launcher in background so we don't depend on the destroyed root
-        import threading
-
-        def _call_launcher():
-            try:
-                if launcher_args:
-                    launcher_func(*launcher_args)
-                else:
-                    launcher_func()
+                launcher_func()
             except Exception as e:
-                # don't crash the UI; print error for debugging
-                print("Back button launcher error:", e)
-
-        t = threading.Thread(target=_call_launcher, daemon=True)
-        t.start()
+                print('make_back_button launch error:', e)
+        except Exception as e:
+            print('make_back_button launch error:', e)
 
     btn = tk.Button(parent, text=text, font=("Arial", 10), bg="white", bd=0, fg="#0b5394", activebackground="white", command=on_back)
     # place so it looks like a corner control; caller can reposition if needed
@@ -871,6 +1071,7 @@ def register_manager(data):
         if cursor: cursor.close()
         if conn: conn.close()
 
+
 def login_manager(email_id, password):
     conn, cursor = None, None
     try:
@@ -893,6 +1094,7 @@ def login_manager(email_id, password):
         if cursor: cursor.close()
         if conn: conn.close()
 
+
 def get_manager_details(manager_id):
     try:
         conn = connect_db()
@@ -914,34 +1116,84 @@ def get_all_employee_feedbacks():
     conn, cursor = None, None
     try:
         conn = connect_db()
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT
-                e.employee_id,
-                e.Name,
-                e.tutored_subject,
-                s.rating,
-                s.comment
-            FROM
-                employee_personal e
-                LEFT JOIN student_feedback s ON e.employee_id = s.employee_id
-            ORDER BY e.Name
-        """)
-        return cursor.fetchall()
+        cursor = conn.cursor(dictionary=True)
+
+        cursor.execute(
+            "SELECT employee_id, Name, tutored_subject FROM employee_personal ORDER BY Name"
+        )
+        employees = cursor.fetchall()
+        emp_map = {
+            row["employee_id"]: {
+                "name": row.get("Name"),
+                "subject": row.get("tutored_subject"),
+                "items": [],
+            }
+            for row in employees
+        }
+
+        ratings_cols = _get_table_columns(cursor, "ratings")
+        ratings_score_col = None
+        for candidate in ("student_feedback", "rating", "final_score"):
+            if candidate in ratings_cols:
+                ratings_score_col = candidate
+                break
+        ratings_comment_col = "comments" if "comments" in ratings_cols else None
+
+        if ratings_score_col or ratings_comment_col:
+            try:
+                score_expr = ratings_score_col if ratings_score_col else "NULL"
+                comment_expr = ratings_comment_col if ratings_comment_col else "NULL"
+                cursor.execute(
+                    f"SELECT employee_id, {score_expr} AS score, {comment_expr} AS msg FROM ratings"
+                )
+                for row in cursor.fetchall():
+                    emp_id = row.get("employee_id")
+                    if emp_id in emp_map:
+                        emp_map[emp_id]["items"].append((row.get("score"), row.get("msg")))
+            except Exception as e:
+                print("ratings feedback fetch warning:", e)
+
+        sf_cols = _get_table_columns(cursor, "student_feedback")
+        sf_score_col = "rating" if "rating" in sf_cols else None
+        sf_comment_col = "comment" if "comment" in sf_cols else ("feedback" if "feedback" in sf_cols else None)
+
+        if sf_score_col or sf_comment_col:
+            try:
+                score_expr = sf_score_col if sf_score_col else "NULL"
+                comment_expr = sf_comment_col if sf_comment_col else "NULL"
+                cursor.execute(
+                    f"SELECT employee_id, {score_expr} AS score, {comment_expr} AS msg FROM student_feedback"
+                )
+                for row in cursor.fetchall():
+                    emp_id = row.get("employee_id")
+                    if emp_id in emp_map:
+                        emp_map[emp_id]["items"].append((row.get("score"), row.get("msg")))
+            except Exception as e:
+                print("student_feedback fetch warning:", e)
+
+        out = []
+        for row in employees:
+            emp_id = row["employee_id"]
+            name = row.get("Name")
+            subject = row.get("tutored_subject")
+            items = emp_map[emp_id]["items"]
+            if not items:
+                out.append((emp_id, name, subject, None, None))
+                continue
+            for score, msg in items:
+                out.append((emp_id, name, subject, score, msg))
+
+        return out
     finally:
         if cursor: cursor.close()
         if conn: conn.close()
         
 def launch_manager_login(root):
-    root.destroy()
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'manager_login.py'))
-    subprocess.Popen([sys.executable, dashboard_path])
+    _launch_script('manager_login.py', root=root)
 
         
 def launch_manager_dashboard(root):
-    root.destroy()
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'manager_dashboard.py'))
-    subprocess.Popen([sys.executable, dashboard_path])
+    _launch_script('manager_dashboard.py', root=root)
 
 def get_total_employees():
     try:
@@ -959,7 +1211,7 @@ def get_total_student():
     try:
         conn = connect_db()
         cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(DISTINCT employee_id) FROM student_feedback")
+        cursor.execute("SELECT COUNT(*) FROM student")
         return cursor.fetchone()[0]
     except:
         return 0
@@ -968,18 +1220,38 @@ def get_total_student():
         if conn: conn.close()
 
 def get_employee_leaderboard():
+    conn = None
+    cursor = None
     try:
         conn = connect_db()
-        cursor = conn.cursor()
-        # include all tutors, avg_rating may be NULL if no ratings yet
-        cursor.execute("""
-            SELECT ep.Name, ROUND(AVG(r.final_score), 2) as avg_rating
-            FROM employee_personal ep
-            LEFT JOIN ratings r ON ep.employee_id = r.employee_id
-            GROUP BY ep.employee_id
-            ORDER BY (AVG(r.final_score) IS NULL) ASC, AVG(r.final_score) DESC
-        """)
-        return cursor.fetchall()
+        cursor = conn.cursor(dictionary=True)
+
+        cursor.execute("SELECT employee_id, Name FROM employee_personal")
+        employees = cursor.fetchall()
+
+        ratings_cols = _get_table_columns(cursor, "ratings")
+        score_col = None
+        for candidate in ("final_score", "student_feedback", "rating"):
+            if candidate in ratings_cols:
+                score_col = candidate
+                break
+
+        score_by_emp = {}
+        if score_col:
+            try:
+                cursor.execute(
+                    f"SELECT employee_id, ROUND(AVG({score_col}), 2) AS avg_rating FROM ratings GROUP BY employee_id"
+                )
+                score_by_emp = {
+                    row["employee_id"]: row.get("avg_rating")
+                    for row in cursor.fetchall()
+                }
+            except Exception as e:
+                print("leaderboard ratings fetch warning:", e)
+
+        rows = [(row["Name"], score_by_emp.get(row["employee_id"])) for row in employees]
+        rows.sort(key=lambda x: (x[1] is None, -(float(x[1]) if x[1] is not None else 0.0), str(x[0]).lower()))
+        return rows
     except Exception as e:
         print("Error loading leaderboard:", e)
         return []
@@ -1014,29 +1286,27 @@ def submit_student_feedback(data):
     if "student_id" not in data:
         raise ValueError("submit_student_feedback requires 'student_id' in data")
 
-    conn = connect_db()
-    cursor = conn.cursor()
+    # Defensive validation: reject any rating outside the allowed 1..5 range.
+    metric_keys = [
+        "student_feedback",
+        "task_efficiency",
+        "engagement_level",
+        "use_of_examples",
+        "adaptability",
+        "after_class_responsiveness",
+        "confidence_boost",
+    ]
+    for key in metric_keys:
+        val = data.get(key)
+        if val is None:
+            raise ValueError(f"Missing required rating field: {key}")
+        try:
+            score = float(val)
+        except Exception:
+            raise ValueError(f"Invalid numeric value for {key}: {val}")
+        if score < 1 or score > 5:
+            raise ValueError(f"{key} must be between 1 and 5")
 
-    sql_ratings = """
-        INSERT INTO ratings (
-            employee_id,
-            manager_id,
-            session_id,
-            student_feedback,
-            task_efficiency,
-            engagement_level,
-            use_of_examples,
-            adaptability,
-            after_class_responsiveness,
-            confidence_boost,
-            final_score,
-            comments,
-            submitted_on
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-    """
-
-    # compute final_score as average of the 7 student metrics (if all present)
     metric_values = [
         data.get("student_feedback", 0),
         data.get("task_efficiency", 0),
@@ -1046,66 +1316,57 @@ def submit_student_feedback(data):
         data.get("after_class_responsiveness", 0),
         data.get("confidence_boost", 0)
     ]
-
-    # avoid division by zero; count only metrics that are numeric (non-None)
     valid_metrics = [v for v in metric_values if v is not None]
-    final_score = round(sum(valid_metrics) / len(valid_metrics), 2) if valid_metrics else 0.0
+    overall_rating = round(sum(valid_metrics) / len(valid_metrics), 2) if valid_metrics else 0.0
+    rating_value = int(round(float(data.get("student_feedback", overall_rating))))
+    submitted_on = _coerce_datetime(data.get("submitted_on"))
+    month_value = submitted_on.month
+    year_value = submitted_on.year
+    feedback_text = _to_text(data.get("comment")).strip()
 
-    submitted_on = data.get("submitted_on")
-    if submitted_on is None:
-        submitted_on = datetime.now()
+    inserted_any = False
+    conn = None
+    cursor = None
+    try:
+        conn = connect_db()
+        cursor = conn.cursor()
 
-    values_ratings = (
-        data["employee_id"],
-        data.get("manager_id", 1),
-        data.get("session_id", None),
-        data.get("student_feedback"),
-        data.get("task_efficiency"),
-        data.get("engagement_level"),
-        data.get("use_of_examples"),
-        data.get("adaptability"),
-        data.get("after_class_responsiveness"),
-        data.get("confidence_boost"),
-        final_score,
-        data.get("comment"),
-        submitted_on
-    )
+        try:
+            cursor.execute(
+                "INSERT INTO ratings (student_id, employee_id, rating, month, year) VALUES (%s, %s, %s, %s, %s)",
+                (data["student_id"], data["employee_id"], rating_value, month_value, year_value)
+            )
+            conn.commit()
+            inserted_any = True
+        except Exception as e:
+            print("ratings insert warning:", e)
+            conn.rollback()
 
-    # Insert into ratings table
-    cursor.execute(sql_ratings, values_ratings)
-    conn.commit()
+        try:
+            cursor.execute(
+                "INSERT INTO student_feedback (student_id, employee_id, feedback, date_submitted) VALUES (%s, %s, %s, %s)",
+                (data["student_id"], data["employee_id"], feedback_text, submitted_on)
+            )
+            conn.commit()
+            inserted_any = True
+        except Exception as e:
+            print("student_feedback insert warning:", e)
+            conn.rollback()
 
-    # Also insert a simplified row into student_feedback so the student dashboard and
-    # other parts of the app (which rely on student_feedback) see the rating immediately.
-    # Use overall student_feedback metric as rating if present (fallback to final_score).
-    rating_value = data.get("student_feedback", final_score)
-    task_eff = data.get("task_efficiency", None)
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
 
-    sql_student_feedback = """
-        INSERT INTO student_feedback (
-            student_id,
-            employee_id,
-            rating,
-            task_efficiency,
-            comment,
-            submitted_on
-        )
-        VALUES (%s, %s, %s, %s, %s, %s)
-    """
-    values_sf = (
-        data["student_id"],
-        data["employee_id"],
-        rating_value,
-        task_eff,
-        data.get("comment"),
-        submitted_on
-    )
-
-    cursor.execute(sql_student_feedback, values_sf)
-    conn.commit()
-
-    cursor.close()
-    conn.close()
+    if not inserted_any:
+        _append_offline_feedback({
+            "student_id": data["student_id"],
+            "employee_id": data["employee_id"],
+            "rating": rating_value,
+            "comment": feedback_text,
+            "submitted_on": submitted_on,
+        })
 
 
 def get_review_periods():
@@ -1221,9 +1482,7 @@ def save_improvement_suggestion(name, email, message):
     conn.close()
     
 def launch_suggest_improvement(root):
-    root.destroy()
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'suggest_improvement.py'))
-    subprocess.Popen([sys.executable, dashboard_path])
+    _launch_script('suggest_improvement.py', root=root)
 
 
 def verify_user_by_name_email(user_type, first_name, last_name, email):
@@ -1441,9 +1700,4 @@ def update_password(user_type, user_id, new_password):
 
 
 def launch_forgot_password(root):
-    try:
-        root.destroy()
-    except Exception:
-        pass
-    dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Views', 'forgot_password.py'))
-    subprocess.Popen([sys.executable, dashboard_path])
+    _launch_script('forgot_password.py', root=root)

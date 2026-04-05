@@ -1,7 +1,6 @@
 import tkinter as tk
 from tkinter import messagebox
 from PIL import Image, ImageTk
-from student_dashboard import launch_student_dashboard
 import globals
 import sys
 import os
@@ -50,9 +49,11 @@ def login():
                         messagebox.showwarning('Warning', 'Failed to save security answer. You can set it later.')
 
             messagebox.showinfo("Login Success", "Welcome Student!")
-            root.destroy()
             globals.student_id = student_id
-            launch_student_dashboard(student_id)
+            try:
+                ml.launch_student_dashboard_by_id(student_id, root)
+            except Exception as e:
+                messagebox.showerror("Dashboard Error", f"Login succeeded but dashboard failed to open.\n{e}")
         else:
             messagebox.showerror("Login Failed", "Invalid credentials.")
 

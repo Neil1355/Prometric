@@ -298,7 +298,7 @@ def main():
         
         # Fetch table to ensure connection is working
         cursor.execute("SELECT DATABASE()")
-        current_db = cursor.fetchone()[0]
+        current_db = conn.database or DB_CONFIG['database']
         print(f"✓ Connected to database: {current_db}")
         print()
         

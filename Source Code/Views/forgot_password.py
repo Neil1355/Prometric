@@ -58,6 +58,16 @@ def launch_forgot_password():
             return
 
         res = ml.verify_user_by_name_email(utype, first, last, email)
+        matched_type = utype
+        if not res:
+            # Fallback: users often choose the wrong account type by mistake.
+            for candidate in ["student", "employee", "manager"]:
+                if candidate == utype:
+                    continue
+                res = ml.verify_user_by_name_email(candidate, first, last, email)
+                if res:
+                    matched_type = candidate
+                    break
         if not res:
             messagebox.showerror("Not found", "No matching user found. Please check the details.")
             return
@@ -70,11 +80,22 @@ def launch_forgot_password():
             uid, table = res
             question = None
 
-        # If a security question exists, ask it; otherwise ask user to contact admin
+        if matched_type != utype:
+            messagebox.showinfo(
+                "Account Type Updated",
+                f"Identity matched as '{matched_type}'. Continuing password reset for that account."
+            )
+            utype = matched_type
+
+        # If a security question exists, ask it; otherwise allow reset after identity verification.
         if question:
             show_question_screen(root, frame, utype, uid, question)
         else:
-            messagebox.showinfo("No security question", "This account does not have a security question set. Please login and set one, or contact your administrator for a password reset.")
+            messagebox.showinfo(
+                "Identity Verified",
+                "No security question is set for this account. You can reset the password now."
+            )
+            show_reset_screen(root, frame, utype, uid)
 
 
     def show_reset_screen(root, frame, utype, uid):

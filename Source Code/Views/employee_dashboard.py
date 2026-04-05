@@ -113,8 +113,9 @@ try:
 except Exception as e:
     print("Background image could not be loaded:", e)
 
-frame = tk.Frame(root, bg="white", padx=20, pady=20)
+frame = tk.Frame(root, bg="white", padx=20, pady=20, width=430, height=600, bd=1, relief="solid")
 frame.place(relx=0.5, rely=0.5, anchor='center')
+frame.pack_propagate(False)
 
 # back button to host
 try:

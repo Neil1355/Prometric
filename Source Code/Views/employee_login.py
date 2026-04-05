@@ -50,10 +50,10 @@ def login():
 
             messagebox.showinfo("Login Success", "Welcome!")
             try:
-                root.destroy()
-            except Exception:
-                pass
-            ml.launch_employee_dashboard(email_id)
+                # Launch dashboard first; only close login after successful spawn.
+                ml.launch_employee_dashboard_by_id(emp_id, root)
+            except Exception as e:
+                messagebox.showerror("Dashboard Error", f"Login succeeded but dashboard failed to open.\n{e}")
         else:
             messagebox.showerror("Login Failed", "Invalid credentials.")
 

@@ -21,7 +21,6 @@ try:
 
     bg_label = tk.Label(root, image=bg_photo)
     bg_label.place(x=0, y=0, relwidth=1, relheight=1)
-    bg_label.image = bg_photo
 except Exception as e:
     print("bg load error:", e)
 

@@ -18,7 +18,7 @@ DB_CONFIG = {
 def _hash_password(plaintext):
     """Hash plaintext password using bcrypt"""
     if not plaintext:
-        return None
+        raise ValueError("Cannot hash an empty password")
     salt = bcrypt.gensalt(rounds=10)
     hashed = bcrypt.hashpw(plaintext.encode('utf-8'), salt)
     return hashed.decode('utf-8')
@@ -57,12 +57,12 @@ def main():
             if not plaintext_pwd or _is_bcrypt(plaintext_pwd):
                 continue
             
-            hashed = _hash_password(plaintext_pwd)
+            hashed = _hash_password(str(plaintext_pwd))
             print(f"  Hashing {email}: {plaintext_pwd} → {hashed[:50]}...")
             
             cursor.execute(
                 "UPDATE employee_personal SET password = %s WHERE email_id = %s",
-                (hashed, email)
+                (hashed, str(email))
             )
             total_updated += cursor.rowcount
         
@@ -74,12 +74,12 @@ def main():
             if not plaintext_pwd or _is_bcrypt(plaintext_pwd):
                 continue
             
-            hashed = _hash_password(plaintext_pwd)
+            hashed = _hash_password(str(plaintext_pwd))
             print(f"  Hashing Student {student_id} ({email}): {plaintext_pwd} → {hashed[:50]}...")
             
             cursor.execute(
                 "UPDATE student SET password = %s WHERE student_id = %s",
-                (hashed, student_id)
+                (hashed, str(student_id))
             )
             total_updated += cursor.rowcount
         
@@ -91,12 +91,12 @@ def main():
             if not plaintext_pwd or _is_bcrypt(plaintext_pwd):
                 continue
             
-            hashed = _hash_password(plaintext_pwd)
+            hashed = _hash_password(str(plaintext_pwd))
             print(f"  Hashing Manager {mgr_id} ({email}): {plaintext_pwd} → {hashed[:50]}...")
             
             cursor.execute(
                 "UPDATE managers SET password = %s WHERE id = %s",
-                (hashed, mgr_id)
+                (hashed, str(mgr_id))
             )
             total_updated += cursor.rowcount
         
@@ -106,8 +106,8 @@ def main():
         # Verify
         cursor.execute("SELECT email_id, LEFT(password, 10) as preview FROM employee_personal LIMIT 3")
         print("\nVerification (Tutors):")
-        for row in cursor.fetchall():
-            print(f"  {row[0]}: {row[1]}...")
+        for email_id, preview in cursor.fetchall():
+            print(f"  {email_id}: {preview}...")
         
         cursor.close()
         conn.close()

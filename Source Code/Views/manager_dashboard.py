@@ -80,8 +80,13 @@ def open_feedback_window(parent_window):
                 anchor="w"
             ).pack(fill="x", padx=20, pady=(15, 5))
 
-        if rating is not None:
-            text = f"⭐ {rating}/10 - {comment}"
+        if rating is not None or (comment is not None and str(comment).strip()):
+            if rating is not None:
+                text = f"⭐ {rating}"
+            else:
+                text = "⭐ Feedback"
+            if comment is not None and str(comment).strip():
+                text = f"{text} - {comment}"
             tk.Label(
                 scroll_frame,
                 text=text,
@@ -108,8 +113,9 @@ def open_feedback_window(parent_window):
         fg="white"
     ).pack(pady=10)
 
-frame = tk.Frame(root, bg="white", padx=20, pady=20)
+frame = tk.Frame(root, bg="white", padx=20, pady=20, width=900, height=430, bd=1, relief="solid")
 frame.place(relx=0.5, rely=0.5, anchor="center")
+frame.pack_propagate(False)
 
 # back button to host
 try:

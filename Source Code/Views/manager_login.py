@@ -48,10 +48,7 @@ def login():
                         messagebox.showwarning('Warning', 'Failed to save security answer. You can set it later.')
 
             messagebox.showinfo("Login Success", f"Welcome, Manager!")
-            root.destroy()  # Dispose the window
-            dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), 'manager_dashboard.py'))
-            import subprocess
-            subprocess.Popen([sys.executable, dashboard_path, str(internal_id)])
+            ml.launch_script('manager_dashboard.py', args=[internal_id], root=root)
         else:
             messagebox.showerror("Login Failed", "Invalid credentials.")
 
